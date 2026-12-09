@@ -1,0 +1,42 @@
+{{template "head" .}}
+<h1>API-токены</h1>
+<p class="muted">Bearer-токены для чтения списка ботов и статуса. Показываются один раз.</p>
+
+{{if .NewToken}}
+<section class="card">
+  <h2>Новый токен</h2>
+  <p class="err">Скопируйте сейчас — больше он не отобразится.</p>
+  <pre class="mono">{{.NewToken}}</pre>
+</section>
+{{end}}
+
+<form method="post" action="/tokens" class="card">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Название
+    <input name="name" required maxlength="64" placeholder="monitoring">
+  </label>
+  <button class="primary" type="submit">Создать токен</button>
+</form>
+
+{{if .Tokens}}
+<table>
+  <thead><tr><th>Название</th><th>Префикс</th><th>Создан</th><th>Последний раз</th><th></th></tr></thead>
+  <tbody>
+  {{range .Tokens}}
+    <tr>
+      <td>{{.Name}}</td>
+      <td class="mono">{{.Prefix}}…</td>
+      <td class="mono">{{ts .CreatedAt}}</td>
+      <td class="mono">{{if .LastUsedAt}}{{ts .LastUsedAt}}{{else}}—{{end}}</td>
+      <td>
+        <form method="post" action="/tokens/{{.ID}}/delete" class="inline">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <button class="danger" type="submit">Отозвать</button>
+        </form>
+      </td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}<p>Токенов пока нет.</p>{{end}}
+{{template "foot" .}}

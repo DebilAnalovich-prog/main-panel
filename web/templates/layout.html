@@ -1,0 +1,36 @@
+{{define "head"}}<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>{{.Title}} · main-panel</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">main-panel</a>
+  {{if .User}}
+  <nav class="nav">
+    <a href="/"{{if eq .Active "bots"}} class="on"{{end}}>Боты</a>
+    <a href="/events"{{if eq .Active "events"}} class="on"{{end}}>События</a>
+    <a href="/audit"{{if eq .Active "audit"}} class="on"{{end}}>Аудит</a>
+    <a href="/tokens"{{if eq .Active "tokens"}} class="on"{{end}}>API</a>
+  </nav>
+  <form method="post" action="/logout" class="inline">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button class="link" type="submit">Выйти · {{.User}}</button>
+  </form>
+  {{end}}
+</header>
+<main class="wrap">
+{{if .Flash}}<p class="flash ok">{{.Flash}}</p>{{end}}
+{{if .Error}}<p class="flash err">{{.Error}}</p>{{end}}
+{{end}}
+
+{{define "foot"}}
+</main>
+<footer class="foot">main-panel v{{.Version}} · релей не хранит сообщения и медиа</footer>
+</body>
+</html>
+{{end}}

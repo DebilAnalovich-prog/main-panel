@@ -1,0 +1,29 @@
+{{template "head" .}}
+<h1>Статус {{.Bot.Name}}</h1>
+<p class="muted">{{.Probe}}</p>
+
+{{if .Me}}
+<section class="card">
+  <h2>getMe</h2>
+  <p>@{{.Me.Username}} · id {{.Me.ID}} · бот: {{.Me.IsBot}}</p>
+</section>
+{{end}}
+
+{{if .Hook}}
+<section class="card">
+  <h2>getWebhookInfo</h2>
+  <table>
+    <tr><th>URL</th><td class="mono">{{if .Hook.URL}}{{.Hook.URL}}{{else}}<span class="err">не установлен</span>{{end}}</td></tr>
+    <tr><th>Ожидают</th><td>{{.Hook.PendingUpdateCount}}</td></tr>
+    <tr><th>Свой сертификат</th><td>{{.Hook.HasCustomCertificate}}</td></tr>
+    <tr><th>IP</th><td class="mono">{{.Hook.IPAddress}}</td></tr>
+    {{if .Hook.LastErrorMessage}}<tr><th>Последняя ошибка</th><td class="err">{{.Hook.LastErrorMessage}}</td></tr>{{end}}
+  </table>
+</section>
+{{end}}
+
+<div class="row">
+  <a class="button" href="/bots/{{.Bot.ID}}">Назад к боту</a>
+  <a class="button" href="/bots/{{.Bot.ID}}/status">Обновить</a>
+</div>
+{{template "foot" .}}
