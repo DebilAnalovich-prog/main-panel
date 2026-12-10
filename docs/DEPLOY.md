@@ -4,13 +4,21 @@
 
 - Linux amd64/arm64, 1 vCPU, 512 МБ RAM, 1 ГБ диска достаточно; целевой сервер —
   1 vCPU / 2 ГБ / 20 ГБ.
-- Go 1.26+ только для сборки; на сервере нужен бинарник.
+- Go 1.26+ и Node 20+ только на машине сборки; на сервере нужен готовый бинарник.
 - Порты **80** (ACME) и **443** (data plane).
 - DNS: A-записи `panel.example.com` и `hook.example.com` → IP релея.
 - Для `api.telegram.org` DNS не меняется: боты указывают на релей через
   `/etc/hosts`.
 
 ## 2. Установка
+
+Соберите бинарник на машине разработчика:
+
+```sh
+make build          # npm ci + vite build + go build -> bin/main-panel
+```
+
+Дальше на сервере:
 
 ```sh
 sudo useradd --system --home /var/lib/main-panel --shell /usr/sbin/nologin main-panel

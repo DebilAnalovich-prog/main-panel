@@ -1,16 +1,18 @@
-// Package admin is the panel: authentication, bot registry, health and audit.
+// Package admin serves the JSON API and the embedded SPA of the panel.
 package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,7 +29,7 @@ import (
 
 const (
 	cookieName = "mp_session"
-	version    = "0.1.0"
+	version    = "0.2.0"
 )
 
 var (
@@ -39,71 +41,65 @@ type ctxKey int
 
 const sessionKey ctxKey = 1
 
-// Server is the admin HTTP handler.
+// Server is the panel API and SPA handler.
 type Server struct {
-	Cfg     config.Config
-	Store   *store.DB
-	Box     *secret.Box
-	TG      *tg.Client
-	Log     *slog.Logger
-	tpl     *template.Template
+	Cfg   config.Config
+	Store *store.DB
+	Box   *secret.Box
+	TG    *tg.Client
+	Log   *slog.Logger
+
 	limiter *auth.LoginLimiter
 	mux     *http.ServeMux
+	spaFS   fs.FS
+	spaFile http.Handler
 }
 
 // New builds the panel.
 func New(cfg config.Config, db *store.DB, box *secret.Box, client *tg.Client, log *slog.Logger) (*Server, error) {
-	s := &Server{Cfg: cfg, Store: db, Box: box, TG: client, Log: log, limiter: auth.NewLoginLimiter(), mux: http.NewServeMux()}
-	tpl, err := template.New("panel").Funcs(template.FuncMap{
-		"ts": func(t time.Time) string {
-			if t.IsZero() {
-				return "—"
-			}
-			return t.Local().Format("02.01.2006 15:04")
-		},
-		"short": func(s string, n int) string {
-			if len(s) <= n {
-				return s
-			}
-			return s[:n] + "…"
-		},
-		"eq": func(a, b string) bool { return a == b },
-	}).ParseFS(web.FS, "templates/*.html")
+	spaFS, err := fs.Sub(web.Dist, "dist")
 	if err != nil {
-		return nil, fmt.Errorf("admin: parse templates: %w", err)
+		return nil, fmt.Errorf("admin: open embedded dist: %w", err)
 	}
-	s.tpl = tpl
+	if _, err := fs.Stat(spaFS, "index.html"); err != nil {
+		return nil, fmt.Errorf("admin: embedded index.html is missing: %w (run `make web`)", err)
+	}
+	s := &Server{
+		Cfg: cfg, Store: db, Box: box, TG: client, Log: log,
+		limiter: auth.NewLoginLimiter(), mux: http.NewServeMux(),
+		spaFS: spaFS, spaFile: http.FileServer(http.FS(spaFS)),
+	}
 	s.routes()
 	return s, nil
 }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.healthz)
-	s.mux.HandleFunc("GET /login", s.loginPage)
-	s.mux.HandleFunc("POST /login", s.loginSubmit)
-	s.mux.Handle("GET /static/", http.StripPrefix("/static/", staticHandler()))
+	s.mux.HandleFunc("POST /api/panel/login", s.login)
+	s.mux.HandleFunc("GET /api/panel/me", s.panel(s.me))
+	s.mux.HandleFunc("POST /api/panel/logout", s.panel(s.logout))
 
-	s.mux.HandleFunc("GET /", s.auth(s.dashboard))
-	s.mux.HandleFunc("POST /logout", s.auth(s.logout))
+	s.mux.HandleFunc("GET /api/panel/overview", s.panel(s.overview))
+	s.mux.HandleFunc("GET /api/panel/bots", s.panel(s.listBots))
+	s.mux.HandleFunc("POST /api/panel/bots", s.panel(s.createBot))
+	s.mux.HandleFunc("GET /api/panel/bots/{id}", s.panel(s.getBot))
+	s.mux.HandleFunc("PUT /api/panel/bots/{id}", s.panel(s.updateBot))
+	s.mux.HandleFunc("DELETE /api/panel/bots/{id}", s.panel(s.deleteBot))
+	s.mux.HandleFunc("POST /api/panel/bots/{id}/toggle", s.panel(s.toggleBot))
+	s.mux.HandleFunc("POST /api/panel/bots/{id}/webhook", s.panel(s.setWebhook))
+	s.mux.HandleFunc("DELETE /api/panel/bots/{id}/webhook", s.panel(s.deleteWebhook))
+	s.mux.HandleFunc("GET /api/panel/bots/{id}/status", s.panel(s.botStatus))
 
-	s.mux.HandleFunc("GET /bots/new", s.auth(s.botNew))
-	s.mux.HandleFunc("POST /bots/new", s.auth(s.botCreate))
-	s.mux.HandleFunc("GET /bots/{id}", s.auth(s.botPage))
-	s.mux.HandleFunc("POST /bots/{id}", s.auth(s.botUpdate))
-	s.mux.HandleFunc("POST /bots/{id}/delete", s.auth(s.botDelete))
-	s.mux.HandleFunc("POST /bots/{id}/toggle", s.auth(s.botToggle))
-	s.mux.HandleFunc("POST /bots/{id}/webhook", s.auth(s.botSetWebhook))
-	s.mux.HandleFunc("POST /bots/{id}/webhook/delete", s.auth(s.botDeleteWebhook))
-	s.mux.HandleFunc("GET /bots/{id}/status", s.auth(s.botStatus))
+	s.mux.HandleFunc("GET /api/panel/events", s.panel(s.events))
+	s.mux.HandleFunc("GET /api/panel/audit", s.panel(s.auditLog))
+	s.mux.HandleFunc("GET /api/panel/tokens", s.panel(s.listTokens))
+	s.mux.HandleFunc("POST /api/panel/tokens", s.panel(s.createToken))
+	s.mux.HandleFunc("DELETE /api/panel/tokens/{id}", s.panel(s.deleteToken))
 
-	s.mux.HandleFunc("GET /events", s.auth(s.eventsPage))
-	s.mux.HandleFunc("GET /audit", s.auth(s.auditPage))
-	s.mux.HandleFunc("GET /tokens", s.auth(s.tokensPage))
-	s.mux.HandleFunc("POST /tokens", s.auth(s.tokenCreate))
-	s.mux.HandleFunc("POST /tokens/{id}/delete", s.auth(s.tokenDelete))
+	s.mux.HandleFunc("GET /api/v1/bots", s.machineBots)
+	s.mux.HandleFunc("GET /api/v1/health", s.machineHealth)
 
-	s.mux.HandleFunc("GET /api/v1/bots", s.apiBots)
-	s.mux.HandleFunc("GET /api/v1/health", s.apiHealth)
+	s.mux.HandleFunc("GET /", s.serveSPA)
 }
 
 // ServeHTTP implements http.Handler.
@@ -114,56 +110,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) securityHeaders(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
-	h.Set("Cache-Control", "no-store")
 	if r.TLS != nil {
 		h.Set("Strict-Transport-Security", "max-age=31536000")
 	}
 }
 
-func staticHandler() http.Handler {
-	sub, err := fs.Sub(web.FS, "static")
-	if err != nil {
-		return http.NotFoundHandler()
-	}
-	fileServer := http.FileServer(http.FS(sub))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=3600")
-		fileServer.ServeHTTP(w, r)
-	})
-}
-
-// auth wraps a handler with session and CSRF checks.
-func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+// panel wraps a handler with session and CSRF checks.
+func (s *Server) panel(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie(cookieName)
-		if err != nil || cookie.Value == "" {
-			s.redirectLogin(w, r)
-			return
-		}
-		sess, err := s.Store.SessionByID(r.Context(), auth.HashToken(cookie.Value))
-		if err != nil {
-			s.Log.Error("session lookup", "err", err)
-			s.redirectLogin(w, r)
-			return
-		}
+		sess := s.session(r)
 		if sess == nil {
-			s.clearCookie(w, r)
-			s.redirectLogin(w, r)
+			writeError(w, http.StatusUnauthorized, "нужен вход")
 			return
 		}
-		if r.Method == http.MethodPost {
-			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-			if err := r.ParseForm(); err != nil {
-				http.Error(w, "bad form", http.StatusBadRequest)
-				return
-			}
-			if !auth.Equal(r.PostFormValue("csrf"), sess.CSRF) {
-				s.Log.Warn("csrf mismatch", "ip", clientIP(r), "path", r.URL.Path)
-				http.Error(w, "csrf token mismatch", http.StatusForbidden)
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if !auth.Equal(r.Header.Get("X-CSRF-Token"), sess.CSRF) {
+				writeError(w, http.StatusForbidden, "csrftoken mismatch")
 				return
 			}
 		}
@@ -171,198 +137,127 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) redirectLogin(w http.ResponseWriter, r *http.Request) {
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+func (s *Server) session(r *http.Request) *model.Session {
+	cookie, err := r.Cookie(cookieName)
+	if err != nil || cookie.Value == "" {
+		return nil
+	}
+	sess, err := s.Store.SessionByID(r.Context(), auth.HashToken(cookie.Value))
+	if err != nil {
+		s.Log.Error("session lookup", "err", err)
+		return nil
+	}
+	return sess
 }
 
-func (s *Server) clearCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteLaxMode,
-	})
-}
-
-func session(r *http.Request) *model.Session {
-	s, _ := r.Context().Value(sessionKey).(*model.Session)
-	return s
+func sessionOf(r *http.Request) *model.Session {
+	sess, _ := r.Context().Value(sessionKey).(*model.Session)
+	return sess
 }
 
 func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	fmt.Fprintf(w, `{"ok":true,"version":%q}`, version)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version})
 }
 
-// ---- login ----
+// ---- SPA ----
 
-func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(cookieName); err == nil {
-		if sess, _ := s.Store.SessionByID(r.Context(), auth.HashToken(c.Value)); sess != nil {
-			http.Redirect(w, r, "/", http.StatusSeeOther)
-			return
+func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if clean == "" || clean == "." {
+		clean = "index.html"
+	}
+	if strings.Contains(clean, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	if clean == "api" || strings.HasPrefix(clean, "api/") {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	if st, err := fs.Stat(s.spaFS, clean); err == nil && !st.IsDir() {
+		if strings.HasPrefix(clean, "assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
 		}
+		s.spaFile.ServeHTTP(w, r)
+		return
 	}
-	s.render(w, "login.html", pageData{Title: "Вход"})
-}
 
-func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad form", http.StatusBadRequest)
+	// A missing file with an extension is a missing asset, not a client route.
+	if ext := path.Ext(clean); ext != "" && ext != ".html" {
+		http.NotFound(w, r)
 		return
 	}
-	ip := clientIP(r)
-	if ok, retry := s.limiter.Check(ip); !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
-		http.Error(w, "слишком много попыток, попробуйте позже", http.StatusTooManyRequests)
-		return
-	}
-	login := strings.TrimSpace(r.PostFormValue("login"))
-	password := r.PostFormValue("password")
-	admin, err := s.Store.AdminByLogin(r.Context(), login)
-	if err != nil {
-		s.Log.Error("admin lookup", "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if admin == nil || !auth.CheckPassword(admin.PassHash, password) {
-		s.limiter.Fail(ip)
-		s.Store.AddAudit(r.Context(), login, "login.failed", "ip="+ip)
-		s.renderStatus(w, http.StatusUnauthorized, "login.html", pageData{
-			Title: "Вход", Error: "неверный логин или пароль",
-		})
-		return
-	}
-	s.limiter.Success(ip)
-	raw, err := auth.Random(32)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	csrf, err := auth.Random(32)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	sess := model.Session{
-		ID: auth.HashToken(raw), AdminID: admin.ID, CSRF: csrf,
-		IP: ip, UserAgent: truncate(r.UserAgent(), 200),
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(s.Cfg.SessionTTL),
-	}
-	if err := s.Store.CreateSession(r.Context(), sess); err != nil {
-		s.Log.Error("create session", "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: raw, Path: "/", MaxAge: int(s.Cfg.SessionTTL.Seconds()),
-		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteLaxMode,
-	})
-	s.Store.AddAudit(r.Context(), admin.Login, "login.ok", "ip="+ip)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
 
-func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	sess := session(r)
-	if sess != nil {
-		_ = s.Store.DeleteSession(r.Context(), sess.ID)
+	data, err := fs.ReadFile(s.spaFS, "index.html")
+	if err != nil {
+		http.Error(w, "panel is not built", http.StatusInternalServerError)
+		return
 	}
-	s.clearCookie(w, r)
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 // ---- helpers ----
 
-type pageData struct {
-	Title    string
-	User     string
-	CSRF     string
-	Active   string
-	Flash    string
-	Error    string
-	Bots     []botView
-	Bot      *botView
-	Events   []model.Event
-	Audit    []model.Audit
-	Tokens   []model.APIToken
-	NewToken string
-	Probe    string
-	Me       *tg.User
-	Hook     *tg.WebhookInfo
-	Version  string
-}
-
-type botView struct {
-	ID         int64
-	Name       string
-	TokenHint  string
-	SecretHint string
-	Domain     string
-	Path       string
-	Upstream   string
-	Enabled    bool
-	Webhook    string
-	Updated    time.Time
-}
-
-func (s *Server) page(r *http.Request, title, active string) pageData {
-	d := pageData{Title: title, Active: active, Version: version}
-	if sess := session(r); sess != nil {
-		d.CSRF = sess.CSRF
-		if a, err := s.Store.AdminByID(r.Context(), sess.AdminID); err == nil && a != nil {
-			d.User = a.Login
-		}
-	}
-	d.Flash, d.Error = flash(r)
-	return d
-}
-
-func (s *Server) render(w http.ResponseWriter, name string, data pageData) {
-	s.renderStatus(w, http.StatusOK, name, data)
-}
-
-func (s *Server) renderStatus(w http.ResponseWriter, status int, name string, data pageData) {
-	if data.Version == "" {
-		data.Version = version
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	if err := s.tpl.ExecuteTemplate(w, name, data); err != nil {
-		s.Log.Error("render template", "name", name, "err", err)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]any{"ok": false, "error": message})
+}
+
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "некорректный JSON")
+		return false
 	}
+	return true
 }
 
-func (s *Server) redirect(w http.ResponseWriter, r *http.Request, path string) {
-	http.Redirect(w, r, path, http.StatusSeeOther)
-}
-
-var flashMessages = map[string]string{
-	"bot_saved":     "бот сохранён",
-	"bot_deleted":   "бот удалён",
-	"bot_toggled":   "статус изменён",
-	"hook_set":      "вебхук установлен",
-	"hook_deleted":  "вебхук удалён",
-	"token_created": "токен создан",
-	"token_deleted": "токен отозван",
-}
-
-func flash(r *http.Request) (string, string) {
-	ok := r.URL.Query().Get("ok")
-	errCode := r.URL.Query().Get("err")
-	msg := flashMessages[ok]
-	switch errCode {
-	case "not_found":
-		return msg, "не найдено"
-	case "invalid":
-		return msg, "проверьте поля формы"
-	case "duplicate":
-		return msg, "такой домен уже занят"
-	case "telegram":
-		return msg, "Telegram отклонил запрос, смотрите события"
-	case "internal":
-		return msg, "внутренняя ошибка"
+func decodeJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(out); err != nil {
+		writeError(w, http.StatusBadRequest, "некорректный JSON")
+		return false
 	}
-	return msg, ""
+	return true
+}
+
+func parseID(r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, err == nil && id > 0
+}
+
+func queryInt(r *http.Request, key string, def, max int) int {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return def
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return def
+	}
+	if value > max {
+		return max
+	}
+	return value
 }
 
 func clientIP(r *http.Request) string {
@@ -372,16 +267,29 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
+func (s *Server) cookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name: cookieName, Value: value, Path: "/", MaxAge: maxAge,
+		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteLaxMode,
+	})
 }
 
-func parseID(r *http.Request) (int64, bool) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	return id, err == nil && id > 0
+func (s *Server) auditFor(r *http.Request, action, details string) {
+	actor := "admin"
+	if sess := sessionOf(r); sess != nil {
+		if admin, err := s.Store.AdminByID(r.Context(), sess.AdminID); err == nil && admin != nil {
+			actor = admin.Login
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	s.Store.AddAudit(ctx, actor, action, details)
+}
+
+func (s *Server) event(r *http.Request, level, kind string, botID int64, message string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	s.Store.AddEvent(ctx, level, kind, botID, message)
 }
 
 // ---- validation ----
@@ -391,55 +299,52 @@ func validateDomain(raw string) (string, error) {
 	if domain == "" {
 		return "", errors.New("домен обязателен")
 	}
-	if !domainPattern.MatchString(domain) || len(domain) > 253 {
+	if !domainPattern.MatchString(domain) || len(domain) > 253 || strings.Contains(domain, "..") {
 		return "", errors.New("домен должен быть вида hook.example.com")
-	}
-	if strings.Contains(domain, "..") {
-		return "", errors.New("домен содержит ..")
 	}
 	return domain, nil
 }
 
 func validatePath(raw string) (string, error) {
-	path := strings.TrimSpace(raw)
-	if path == "" {
+	value := strings.TrimSpace(raw)
+	if value == "" {
 		return "/", nil
 	}
-	if !strings.HasPrefix(path, "/") || strings.Contains(path, "..") || strings.ContainsAny(path, "?#") || len(path) > 128 {
+	if !strings.HasPrefix(value, "/") || strings.Contains(value, "..") || strings.ContainsAny(value, "?#") || len(value) > 128 {
 		return "", errors.New("путь должен начинаться с / и не содержать .., ? или #")
 	}
-	return path, nil
+	return value, nil
 }
 
 func validateUpstream(raw string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", nil
+	}
+	u, err := url.Parse(value)
 	if err != nil {
 		return "", errors.New("некорректный upstream URL")
 	}
 	if u.Scheme != "https" {
 		return "", errors.New("upstream должен быть https://")
 	}
-	if u.Host == "" || u.User != nil || u.Fragment != "" || len(raw) > 500 {
+	if u.Host == "" || u.User != nil || u.Fragment != "" || len(value) > 500 {
 		return "", errors.New("некорректный upstream URL")
 	}
 	return u.String(), nil
 }
 
 func validateSecret(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	value := strings.TrimSpace(raw)
+	if value == "" {
 		token, err := auth.Random(32)
 		if err != nil {
 			return "", err
 		}
 		return token, nil
 	}
-	if !secretPattern.MatchString(raw) {
+	if !secretPattern.MatchString(value) {
 		return "", errors.New("секрет: только A-Za-z0-9_-, до 256 символов")
 	}
-	return raw, nil
-}
-
-func contextWithTimeout(r *http.Request, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(r.Context(), d)
+	return value, nil
 }

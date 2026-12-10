@@ -1,112 +1,149 @@
 package admin
 
 import (
-	"encoding/json"
+	"context"
+	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/DebilAnalovich-prog/main-panel/internal/auth"
 	"github.com/DebilAnalovich-prog/main-panel/internal/model"
 )
 
-func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
-	bots, err := s.Store.ListBots(r.Context())
-	if err != nil {
-		s.Log.Error("list bots", "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	d := s.page(r, "Боты", "bots")
-	for _, b := range bots {
-		d.Bots = append(d.Bots, botViewOf(b))
-	}
-	ctx, cancel := contextWithTimeout(r, s.Cfg.UpstreamTimeout)
-	defer cancel()
-	if latency, err := s.TG.Probe(ctx); err != nil {
-		d.Probe = "недоступен: " + err.Error()
-	} else {
-		d.Probe = "доступен, " + latency.Round(1).String()
-	}
-	s.render(w, "dashboard.html", d)
+type eventDTO struct {
+	ID      int64  `json:"id"`
+	Time    string `json:"time"`
+	Level   string `json:"level"`
+	BotID   int64  `json:"bot_id"`
+	Kind    string `json:"kind"`
+	Message string `json:"message"`
 }
 
-func (s *Server) eventsPage(w http.ResponseWriter, r *http.Request) {
-	events, err := s.Store.ListEvents(r.Context(), 150)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	d := s.page(r, "События", "events")
-	d.Events = events
-	s.render(w, "events.html", d)
+type auditDTO struct {
+	ID      int64  `json:"id"`
+	Time    string `json:"time"`
+	Actor   string `json:"actor"`
+	Action  string `json:"action"`
+	Details string `json:"details"`
 }
 
-func (s *Server) auditPage(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.Store.ListAudit(r.Context(), 150)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	d := s.page(r, "Аудит", "audit")
-	d.Audit = rows
-	s.render(w, "audit.html", d)
+type tokenDTO struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Prefix     string `json:"prefix"`
+	CreatedAt  string `json:"created_at"`
+	LastUsedAt string `json:"last_used_at,omitempty"`
 }
 
-func (s *Server) tokensPage(w http.ResponseWriter, r *http.Request) {
-	tokens, err := s.Store.ListAPITokens(r.Context())
+func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	limit := queryInt(r, "limit", 150, 500)
+	rows, err := s.Store.ListEvents(r.Context(), limit)
 	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "не удалось прочитать события")
 		return
 	}
-	d := s.page(r, "API-токены", "tokens")
-	d.Tokens = tokens
-	s.render(w, "tokens.html", d)
+	out := make([]eventDTO, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, eventDTO{
+			ID: row.ID, Time: row.Time.UTC().Format(time.RFC3339), Level: row.Level,
+			BotID: row.BotID, Kind: row.Kind, Message: row.Message,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "events": out})
 }
 
-func (s *Server) tokenCreate(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimSpace(r.PostFormValue("name"))
+func (s *Server) auditLog(w http.ResponseWriter, r *http.Request) {
+	limit := queryInt(r, "limit", 150, 500)
+	rows, err := s.Store.ListAudit(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось прочитать аудит")
+		return
+	}
+	out := make([]auditDTO, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, auditDTO{
+			ID: row.ID, Time: row.Time.UTC().Format(time.RFC3339), Actor: row.Actor,
+			Action: row.Action, Details: row.Details,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "audit": out})
+}
+
+func (s *Server) listTokens(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.Store.ListAPITokens(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось прочитать токены")
+		return
+	}
+	out := make([]tokenDTO, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, tokenToDTO(row))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tokens": out})
+}
+
+func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name string `json:"name"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	name := strings.TrimSpace(in.Name)
 	if name == "" || len([]rune(name)) > 64 {
-		s.redirect(w, r, "/tokens?err=invalid")
+		writeError(w, http.StatusBadRequest, "название: 1–64 символа")
 		return
 	}
 	raw, err := auth.Random(32)
 	if err != nil {
-		s.redirect(w, r, "/tokens?err=internal")
+		writeError(w, http.StatusInternalServerError, "не удалось создать токен")
 		return
 	}
 	token := "rp_" + raw
-	if err := s.Store.CreateAPIToken(r.Context(), model.APIToken{
-		Name: name, Prefix: token[:12], Hash: auth.HashToken(token),
-	}); err != nil {
+	item := model.APIToken{Name: name, Prefix: token[:12], Hash: auth.HashToken(token)}
+	if err := s.Store.CreateAPIToken(r.Context(), item); err != nil {
 		s.Log.Error("create api token", "err", err)
-		s.redirect(w, r, "/tokens?err=internal")
+		writeError(w, http.StatusInternalServerError, "не удалось создать токен")
 		return
 	}
-	s.audit(r, "token.create", "name="+name)
-	tokens, _ := s.Store.ListAPITokens(r.Context())
-	d := s.page(r, "API-токены", "tokens")
-	d.Tokens = tokens
-	d.NewToken = token
-	s.render(w, "tokens.html", d)
+	s.auditFor(r, "token.create", "name="+name)
+	rows, _ := s.Store.ListAPITokens(r.Context())
+	var created tokenDTO
+	for _, row := range rows {
+		if row.Name == name && row.Prefix == item.Prefix {
+			created = tokenToDTO(row)
+			break
+		}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "token": token, "item": created})
 }
 
-func (s *Server) tokenDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) deleteToken(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		s.redirect(w, r, "/tokens?err=not_found")
+		writeError(w, http.StatusNotFound, "токен не найден")
 		return
 	}
 	if err := s.Store.DeleteAPIToken(r.Context(), id); err != nil {
-		s.redirect(w, r, "/tokens?err=internal")
+		writeError(w, http.StatusInternalServerError, "не удалось отозвать токен")
 		return
 	}
-	s.audit(r, "token.delete", "id="+r.PathValue("id"))
-	s.redirect(w, r, "/tokens?ok=token_deleted")
+	s.auditFor(r, "token.delete", fmt.Sprintf("id=%d", id))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// ---- API ----
+func tokenToDTO(row model.APIToken) tokenDTO {
+	dto := tokenDTO{ID: row.ID, Name: row.Name, Prefix: row.Prefix, CreatedAt: row.CreatedAt.UTC().Format(time.RFC3339)}
+	if !row.LastUsedAt.IsZero() {
+		dto.LastUsedAt = row.LastUsedAt.UTC().Format(time.RFC3339)
+	}
+	return dto
+}
 
-func (s *Server) apiToken(r *http.Request) *model.APIToken {
+// ---- machine API ----
+
+func (s *Server) machineToken(r *http.Request) *model.APIToken {
 	raw := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 	if raw == "" || !strings.HasPrefix(raw, "rp_") {
 		return nil
@@ -119,46 +156,30 @@ func (s *Server) apiToken(r *http.Request) *model.APIToken {
 	return token
 }
 
-func (s *Server) apiBots(w http.ResponseWriter, r *http.Request) {
-	if s.apiToken(r) == nil {
-		apiError(w, http.StatusUnauthorized, "unauthorized")
+func (s *Server) machineBots(w http.ResponseWriter, r *http.Request) {
+	if s.machineToken(r) == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 	bots, err := s.Store.ListBots(r.Context())
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, "internal error")
+		writeError(w, http.StatusInternalServerError, "не удалось прочитать ботов")
 		return
 	}
-	type row struct {
-		ID        int64  `json:"id"`
-		Name      string `json:"name"`
-		Domain    string `json:"webhook_domain"`
-		Path      string `json:"webhook_path"`
-		Upstream  string `json:"upstream_url"`
-		Enabled   bool   `json:"enabled"`
-		TokenHint string `json:"token_hint"`
-		Webhook   string `json:"webhook_url"`
-	}
-	out := make([]row, 0, len(bots))
-	for _, b := range bots {
-		hook := ""
-		if b.WebhookDomain != "" {
-			hook = "https://" + b.WebhookDomain + b.WebhookPath
-		}
-		out = append(out, row{
-			ID: b.ID, Name: b.Name, Domain: b.WebhookDomain, Path: b.WebhookPath,
-			Upstream: b.UpstreamURL, Enabled: b.Enabled, TokenHint: b.TokenHint, Webhook: hook,
-		})
+	out := make([]botDTO, 0, len(bots))
+	for _, bot := range bots {
+		dto := toDTO(bot)
+		out = append(out, dto)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bots": out})
 }
 
-func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
-	if s.apiToken(r) == nil {
-		apiError(w, http.StatusUnauthorized, "unauthorized")
+func (s *Server) machineHealth(w http.ResponseWriter, r *http.Request) {
+	if s.machineToken(r) == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	ctx, cancel := contextWithTimeout(r, s.Cfg.UpstreamTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	latency, err := s.TG.Probe(ctx)
 	if err != nil {
@@ -166,15 +187,4 @@ func (s *Server) apiHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "telegram_ms": latency.Milliseconds()})
-}
-
-func apiError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
 }

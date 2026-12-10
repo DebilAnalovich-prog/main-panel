@@ -19,16 +19,33 @@ Telegram ──POST──► hook.example.com ──forward──► https://bot
 - Релей не терминирует TLS для `api.telegram.org`: трафик бота остаётся
   end-to-end шифрованным, токен и сообщения релею недоступны.
 - Нет VPN-протокола: снаружи это обычный HTTPS к вашим доменам.
-- Один бинарник, SQLite, без Docker и без Node.
+- Один бинарник, SQLite и встроенный SPA; на сервере не нужен Node.
 
 ## Сборка
 
-Нужен Go 1.26+.
+Нужен Go 1.26+ и Node 20+ — Node только на машине сборки.
 
 ```sh
-make build          # bin/main-panel
+make build          # npm ci + vite build, затем go build -> bin/main-panel
 make test           # go test ./...
+make web-test       # vitest
 make vet
+```
+
+Фронтенд живёт в `web/` (Vue 3 + Vite + TypeScript), собирается в `web/dist` и
+встраивается в бинарник через `go:embed`. На сервере Node не нужен.
+
+Разработка фронтенда:
+
+```sh
+# терминал 1: бэкенд на loopback
+MP_ADMIN_LISTEN=127.0.0.1:18090 MP_LISTEN=127.0.0.1:18443 \
+MP_HTTP_LISTEN=off MP_DB=/tmp/mp.db MP_SECRET_KEY=... \
+MP_ADMIN_PASSWORD=... go run .
+
+# терминал 2: Vite с прокси /api -> :18090
+cd web && npm run dev
+# http://localhost:5173
 ```
 
 ## Быстрый старт (локально)
@@ -43,11 +60,24 @@ export MP_ADMIN_HOST=panel.local
 export MP_ADMIN_LISTEN=127.0.0.1:18090
 # Для локального HTTPS нужен сертификат с SAN panel.local:
 export MP_TLS_CERT=/tmp/cert.pem MP_TLS_KEY=/tmp/key.pem
-go run .
+make web && go run .
 ```
 
 Панель: `http://127.0.0.1:18090/` (или `https://panel.local:18443/`).
 Первый вход: `admin` и пароль из `MP_ADMIN_PASSWORD`.
+
+## Панель
+
+Отдельный SPA на Vue 3, собранный в статику и встроенный в бинарник. Страницы:
+
+- **Боты** — карточки со статусом, доменом, upstream и маской токена.
+- **Бот** — создание и редактирование, установка и снятие вебхука, вкл/выкл, удаление.
+- **Статус** — `getMe`, `getWebhookInfo`, проверка доступности Telegram.
+- **События** и **Аудит** — метаданные без тел сообщений.
+- **API** — Bearer-токены для автоматизации.
+
+Фронтенд не использует UI-библиотек и CDN: ~44 КБ gzip JS, один CSS, CSP без
+inline-скриптов. Авторизация — cookie-сессия, CSRF-заголовок `X-CSRF-Token`.
 
 ## Переменные окружения
 

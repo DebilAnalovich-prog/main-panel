@@ -61,6 +61,7 @@ SNI/DPI и варианты обхода, описанные в `docs/ARCHITECTU
   upstream бота, сохраняя `X-Telegram-Bot-Api-Secret-Token`; тело не логируется.
 - **Реестр ботов**: имя, токен (шифруется), домен вебхука, upstream URL, список
   разрешённых source IP, включён/выключен.
+- **SPA-панель** на Vue 3 + Vite: отдельный фронтенд, собирается в статику и встраивается в бинарник; JSON API с cookie-сессией и CSRF.
 - **Безопасность админки**: bcrypt, серверные сессии в SQLite, CSRF, rate limit
   логина, `Secure`/`HttpOnly`/`SameSite`, CSP без inline, HSTS.
 - **Шифрование токенов** AES-256-GCM ключом из окружения; в UI только маска
@@ -94,7 +95,7 @@ SNI/DPI и варианты обхода, описанные в `docs/ARCHITECTU
 - Запуск и изоляция процессов ботов (это делает systemd/UTBPanel).
 - Docker-оркестрация, multi-node, Kubernetes.
 - Postgres/Redis: на 2 ГБ хватает SQLite и памяти процесса.
-- React/Vue SPA и npm-сборка: серверные шаблоны + один CSS.
+- Тяжёлые UI-библиотеки и CDN: SPA собирается в статику и встраивается в бинарник.
 - Биллинг, подписки, мультитенантность.
 - Хранение сообщений пользователей и медиа.
 
@@ -123,9 +124,10 @@ SNI/DPI и варианты обхода, описанные в `docs/ARCHITECTU
 
 ## 6. Стек
 
-- Go 1.22+ (в проекте проверяется `go.mod`), только stdlib + `golang.org/x/crypto`
+- Go 1.26+ (в проекте проверяется `go.mod`), только stdlib + `golang.org/x/crypto`
   (`bcrypt`, `acme/autocert`) + `modernc.org/sqlite` (без CGO).
-- `html/template` + `embed` для UI, один CSS, ноль JS.
+- Vue 3 + Vite + TypeScript для SPA, без UI-библиотек и CDN; сборка в `web/dist`
+  и `go:embed` в бинарник.
 - systemd, без обязательного Docker.
 
 ## 7. Итог

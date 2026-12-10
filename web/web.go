@@ -1,9 +1,9 @@
-// Package web embeds the panel templates and stylesheet.
+// Package web embeds the built single-page panel.
 package web
 
 import "embed"
 
-// FS holds templates and static assets.
+// Dist holds the Vite build output. Rebuild with `make web`.
 //
-//go:embed templates/*.html static/*
-var FS embed.FS
+//go:embed dist
+var Dist embed.FS

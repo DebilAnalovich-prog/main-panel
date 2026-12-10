@@ -13,254 +13,327 @@ import (
 	"github.com/DebilAnalovich-prog/main-panel/internal/tg"
 )
 
-func (s *Server) botNew(w http.ResponseWriter, r *http.Request) {
-	d := s.page(r, "Новый бот", "bots")
-	d.Bot = &botView{Enabled: true, Path: "/"}
-	s.render(w, "bot_form.html", d)
+type botInput struct {
+	Name          string `json:"name"`
+	Token         string `json:"token"`
+	WebhookSecret string `json:"webhook_secret"`
+	WebhookDomain string `json:"webhook_domain"`
+	WebhookPath   string `json:"webhook_path"`
+	UpstreamURL   string `json:"upstream_url"`
+	Enabled       bool   `json:"enabled"`
 }
 
-func (s *Server) botPage(w http.ResponseWriter, r *http.Request) {
+type botDTO struct {
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	TokenHint     string `json:"token_hint"`
+	SecretHint    string `json:"secret_hint"`
+	WebhookDomain string `json:"webhook_domain"`
+	WebhookPath   string `json:"webhook_path"`
+	UpstreamURL   string `json:"upstream_url"`
+	Enabled       bool   `json:"enabled"`
+	WebhookURL    string `json:"webhook_url"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+func toDTO(bot model.Bot) botDTO {
+	dto := botDTO{
+		ID: bot.ID, Name: bot.Name, TokenHint: bot.TokenHint, SecretHint: bot.WebhookSecretHint,
+		WebhookDomain: bot.WebhookDomain, WebhookPath: bot.WebhookPath, UpstreamURL: bot.UpstreamURL,
+		Enabled: bot.Enabled, CreatedAt: bot.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt: bot.UpdatedAt.UTC().Format(time.RFC3339),
+	}
+	if bot.WebhookDomain != "" {
+		dto.WebhookURL = "https://" + bot.WebhookDomain + bot.WebhookPath
+	}
+	return dto
+}
+
+func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
+	bots, err := s.Store.ListBots(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось прочитать ботов")
+		return
+	}
+	out := make([]botDTO, 0, len(bots))
+	for _, bot := range bots {
+		out = append(out, toDTO(bot))
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	telegram := map[string]any{"ok": false}
+	if latency, err := s.TG.Probe(ctx); err != nil {
+		telegram["error"] = err.Error()
+	} else {
+		telegram["ok"] = true
+		telegram["ms"] = latency.Milliseconds()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bots": out, "telegram": telegram})
+}
+
+func (s *Server) listBots(w http.ResponseWriter, r *http.Request) {
+	bots, err := s.Store.ListBots(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось прочитать ботов")
+		return
+	}
+	out := make([]botDTO, 0, len(bots))
+	for _, bot := range bots {
+		out = append(out, toDTO(bot))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bots": out})
+}
+
+func (s *Server) getBot(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	bot, err := s.Store.BotByID(r.Context(), id)
 	if err != nil || bot == nil {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
-	d := s.page(r, "Бот "+bot.Name, "bots")
-	view := botViewOf(*bot)
-	d.Bot = &view
-	s.render(w, "bot_form.html", d)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": toDTO(*bot)})
 }
 
-func (s *Server) botCreate(w http.ResponseWriter, r *http.Request) {
-	bot, err := s.botFromForm(r, nil)
+func (s *Server) createBot(w http.ResponseWriter, r *http.Request) {
+	var in botInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	bot, err := s.botFromInput(in, nil)
 	if err != nil {
-		d := s.page(r, "Новый бот", "bots")
-		d.Bot = viewFromForm(r)
-		d.Error = err.Error()
-		s.renderStatus(w, http.StatusBadRequest, "bot_form.html", d)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	id, err := s.Store.CreateBot(r.Context(), bot)
 	if err != nil {
-		d := s.page(r, "Новый бот", "bots")
-		d.Bot = viewFromForm(r)
 		if strings.Contains(err.Error(), "UNIQUE") {
-			d.Error = "такой домен уже занят"
-		} else {
-			d.Error = "не удалось сохранить бота"
-			s.Log.Error("create bot", "err", err)
+			writeError(w, http.StatusConflict, "такой домен уже занят")
+			return
 		}
-		s.renderStatus(w, http.StatusBadRequest, "bot_form.html", d)
+		s.Log.Error("create bot", "err", err)
+		writeError(w, http.StatusInternalServerError, "не удалось сохранить бота")
 		return
 	}
-	s.audit(r, "bot.create", fmt.Sprintf("id=%d name=%q", id, bot.Name))
+	created, _ := s.Store.BotByID(r.Context(), id)
+	s.auditFor(r, "bot.create", fmt.Sprintf("id=%d name=%q", id, bot.Name))
 	s.event(r, "info", "admin", id, "бот создан")
-	s.redirect(w, r, fmt.Sprintf("/bots/%d?ok=bot_saved", id))
+	status := http.StatusCreated
+	if created == nil {
+		status = http.StatusNoContent
+		writeJSON(w, status, map[string]any{"ok": true})
+		return
+	}
+	writeJSON(w, status, map[string]any{"ok": true, "bot": toDTO(*created)})
 }
 
-func (s *Server) botUpdate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) updateBot(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	existing, err := s.Store.BotByID(r.Context(), id)
 	if err != nil || existing == nil {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
-	bot, err := s.botFromForm(r, existing)
+	var in botInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	bot, err := s.botFromInput(in, existing)
 	if err != nil {
-		d := s.page(r, "Бот "+existing.Name, "bots")
-		view := viewFromForm(r)
-		view.ID, view.TokenHint, view.SecretHint = existing.ID, existing.TokenHint, existing.WebhookSecretHint
-		d.Bot = view
-		d.Error = err.Error()
-		s.renderStatus(w, http.StatusBadRequest, "bot_form.html", d)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	bot.ID = id
 	if err := s.Store.UpdateBot(r.Context(), bot); err != nil {
-		d := s.page(r, "Бот "+existing.Name, "bots")
-		view := botViewOf(*existing)
-		d.Bot = &view
 		if strings.Contains(err.Error(), "UNIQUE") {
-			d.Error = "такой домен уже занят"
-		} else {
-			d.Error = "не удалось сохранить бота"
-			s.Log.Error("update bot", "err", err)
+			writeError(w, http.StatusConflict, "такой домен уже занят")
+			return
 		}
-		s.renderStatus(w, http.StatusBadRequest, "bot_form.html", d)
+		s.Log.Error("update bot", "err", err)
+		writeError(w, http.StatusInternalServerError, "не удалось сохранить бота")
 		return
 	}
-	s.audit(r, "bot.update", fmt.Sprintf("id=%d name=%q", id, bot.Name))
-	s.redirect(w, r, fmt.Sprintf("/bots/%d?ok=bot_saved", id))
+	updated, err := s.Store.BotByID(r.Context(), id)
+	if err != nil || updated == nil {
+		writeError(w, http.StatusInternalServerError, "бот сохранён, но не читается")
+		return
+	}
+	s.auditFor(r, "bot.update", fmt.Sprintf("id=%d name=%q", id, bot.Name))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": toDTO(*updated)})
 }
 
-func (s *Server) botDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) deleteBot(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	bot, err := s.Store.BotByID(r.Context(), id)
 	if err != nil || bot == nil {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	if err := s.Store.DeleteBot(r.Context(), id); err != nil {
 		s.Log.Error("delete bot", "err", err)
-		s.redirect(w, r, "/?err=internal")
+		writeError(w, http.StatusInternalServerError, "не удалось удалить бота")
 		return
 	}
-	s.audit(r, "bot.delete", fmt.Sprintf("id=%d name=%q", id, bot.Name))
+	s.auditFor(r, "bot.delete", fmt.Sprintf("id=%d name=%q", id, bot.Name))
 	s.event(r, "warn", "admin", id, "бот удалён")
-	s.redirect(w, r, "/?ok=bot_deleted")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) botToggle(w http.ResponseWriter, r *http.Request) {
+func (s *Server) toggleBot(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	bot, err := s.Store.BotByID(r.Context(), id)
 	if err != nil || bot == nil {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	bot.Enabled = !bot.Enabled
 	if err := s.Store.UpdateBot(r.Context(), *bot); err != nil {
 		s.Log.Error("toggle bot", "err", err)
-		s.redirect(w, r, "/?err=internal")
+		writeError(w, http.StatusInternalServerError, "не удалось изменить статус")
 		return
 	}
-	s.audit(r, "bot.toggle", fmt.Sprintf("id=%d enabled=%v", id, bot.Enabled))
-	s.redirect(w, r, fmt.Sprintf("/bots/%d?ok=bot_toggled", id))
+	s.auditFor(r, "bot.toggle", fmt.Sprintf("id=%d enabled=%v", id, bot.Enabled))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": toDTO(*bot)})
 }
 
-func (s *Server) botSetWebhook(w http.ResponseWriter, r *http.Request) {
+func (s *Server) setWebhook(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	bot, err := s.Store.BotByID(r.Context(), id)
 	if err != nil || bot == nil {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	if bot.WebhookDomain == "" {
-		s.redirect(w, r, fmt.Sprintf("/bots/%d?err=invalid", id))
+		writeError(w, http.StatusBadRequest, "сначала укажите домен вебхука")
 		return
 	}
+	var in struct {
+		DropPending bool `json:"drop_pending"`
+	}
+	if !decodeOptionalJSON(w, r, &in) {
+		return
+	}
+
 	token, err := s.Box.Open(bot.TokenEnc)
 	if err != nil {
 		s.Log.Error("decrypt token", "err", err)
-		s.redirect(w, r, fmt.Sprintf("/bots/%d?err=internal", id))
+		writeError(w, http.StatusInternalServerError, "не удалось расшифровать токен")
 		return
 	}
-	webhookSecret, _ := s.Box.Open(bot.WebhookSecretEnc)
+	hookSecret, _ := s.Box.Open(bot.WebhookSecretEnc)
 	hookURL := "https://" + bot.WebhookDomain + bot.WebhookPath
-	drop := r.PostFormValue("drop_pending") == "on"
-	ctx, cancel := contextWithTimeout(r, s.Cfg.UpstreamTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.Cfg.UpstreamTimeout)
 	defer cancel()
-	if err := s.TG.SetWebhook(ctx, token, hookURL, webhookSecret, drop); err != nil {
+	if err := s.TG.SetWebhook(ctx, token, hookURL, hookSecret, in.DropPending); err != nil {
 		s.Log.Warn("setWebhook", "bot", id, "err", err)
 		s.event(r, "error", "telegram", id, "setWebhook: "+err.Error())
-		s.redirect(w, r, fmt.Sprintf("/bots/%d?err=telegram", id))
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.audit(r, "bot.webhook.set", fmt.Sprintf("id=%d url=%s", id, hookURL))
+	s.auditFor(r, "bot.webhook.set", fmt.Sprintf("id=%d url=%s", id, hookURL))
 	s.event(r, "info", "telegram", id, "вебхук установлен: "+hookURL)
-	s.redirect(w, r, fmt.Sprintf("/bots/%d?ok=hook_set", id))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": hookURL})
 }
 
-func (s *Server) botDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+func (s *Server) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	bot, err := s.Store.BotByID(r.Context(), id)
 	if err != nil || bot == nil {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	token, err := s.Box.Open(bot.TokenEnc)
 	if err != nil {
-		s.redirect(w, r, fmt.Sprintf("/bots/%d?err=internal", id))
+		writeError(w, http.StatusInternalServerError, "не удалось расшифровать токен")
 		return
 	}
-	ctx, cancel := contextWithTimeout(r, s.Cfg.UpstreamTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.Cfg.UpstreamTimeout)
 	defer cancel()
 	if err := s.TG.DeleteWebhook(ctx, token, false); err != nil {
 		s.Log.Warn("deleteWebhook", "bot", id, "err", err)
 		s.event(r, "error", "telegram", id, "deleteWebhook: "+err.Error())
-		s.redirect(w, r, fmt.Sprintf("/bots/%d?err=telegram", id))
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.audit(r, "bot.webhook.delete", fmt.Sprintf("id=%d", id))
-	s.redirect(w, r, fmt.Sprintf("/bots/%d?ok=hook_deleted", id))
+	s.auditFor(r, "bot.webhook.delete", fmt.Sprintf("id=%d", id))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) botStatus(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
 	bot, err := s.Store.BotByID(r.Context(), id)
 	if err != nil || bot == nil {
-		s.redirect(w, r, "/?err=not_found")
+		writeError(w, http.StatusNotFound, "бот не найден")
 		return
 	}
-	d := s.page(r, "Статус "+bot.Name, "bots")
-	view := botViewOf(*bot)
-	d.Bot = &view
 
-	ctx, cancel := contextWithTimeout(r, s.Cfg.UpstreamTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+
+	result := map[string]any{"ok": true}
 	if latency, err := s.TG.Probe(ctx); err != nil {
-		d.Probe = "Telegram недоступен: " + err.Error()
+		result["probe"] = "Telegram недоступен: " + err.Error()
+		result["probe_ok"] = false
 	} else {
-		d.Probe = "Telegram доступен, " + latency.Round(1).String()
+		result["probe"] = "Telegram доступен, " + latency.Round(time.Millisecond).String()
+		result["probe_ok"] = true
 	}
 
 	token, err := s.Box.Open(bot.TokenEnc)
 	if err != nil {
-		d.Error = "не удалось расшифровать токен"
-		s.render(w, "bot_status.html", d)
+		writeError(w, http.StatusInternalServerError, "не удалось расшифровать токен")
 		return
 	}
-	me, err := s.TG.GetMe(ctx, token)
-	if err != nil {
-		d.Error = err.Error()
+	if user, err := s.TG.GetMe(ctx, token); err != nil {
+		result["error"] = err.Error()
 	} else {
-		d.Me = me
+		result["me"] = user
 	}
-	hook, err := s.TG.GetWebhookInfo(ctx, token)
-	if err != nil {
-		if d.Error == "" {
-			d.Error = err.Error()
+	if info, err := s.TG.GetWebhookInfo(ctx, token); err != nil {
+		if _, ok := result["error"]; !ok {
+			result["error"] = err.Error()
 		}
 	} else {
-		d.Hook = hook
+		result["hook"] = info
 	}
-	s.render(w, "bot_status.html", d)
+	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) botFromForm(r *http.Request, existing *model.Bot) (model.Bot, error) {
-	name := strings.TrimSpace(r.PostFormValue("name"))
+func (s *Server) botFromInput(in botInput, existing *model.Bot) (model.Bot, error) {
+	name := strings.TrimSpace(in.Name)
 	if name == "" || len([]rune(name)) > 64 {
 		return model.Bot{}, errors.New("имя: 1–64 символа")
 	}
-	bot := model.Bot{Name: name, Enabled: r.PostFormValue("enabled") == "on", WebhookPath: "/"}
+	bot := model.Bot{Name: name, Enabled: in.Enabled, WebhookPath: "/"}
 
 	if existing != nil {
 		bot.ID = existing.ID
@@ -268,7 +341,7 @@ func (s *Server) botFromForm(r *http.Request, existing *model.Bot) (model.Bot, e
 		bot.WebhookSecretEnc, bot.WebhookSecretHint = existing.WebhookSecretEnc, existing.WebhookSecretHint
 	}
 
-	if raw := strings.TrimSpace(r.PostFormValue("token")); raw != "" {
+	if raw := strings.TrimSpace(in.Token); raw != "" {
 		if !tg.ValidToken(raw) {
 			return model.Bot{}, errors.New("токен не похож на телеграмный (<id>:<ключ>)")
 		}
@@ -281,29 +354,29 @@ func (s *Server) botFromForm(r *http.Request, existing *model.Bot) (model.Bot, e
 		return model.Bot{}, errors.New("токен обязателен")
 	}
 
-	if raw := strings.TrimSpace(r.PostFormValue("webhook_secret")); raw != "" {
-		secretValue, err := validateSecret(raw)
+	if raw := strings.TrimSpace(in.WebhookSecret); raw != "" {
+		value, err := validateSecret(raw)
 		if err != nil {
 			return model.Bot{}, err
 		}
-		sealed, err := s.Box.Seal(secretValue)
+		sealed, err := s.Box.Seal(value)
 		if err != nil {
 			return model.Bot{}, err
 		}
-		bot.WebhookSecretEnc, bot.WebhookSecretHint = sealed, secret.MaskSecret(secretValue)
+		bot.WebhookSecretEnc, bot.WebhookSecretHint = sealed, secret.MaskSecret(value)
 	} else if existing == nil {
-		secretValue, err := validateSecret("")
+		value, err := validateSecret("")
 		if err != nil {
 			return model.Bot{}, err
 		}
-		sealed, err := s.Box.Seal(secretValue)
+		sealed, err := s.Box.Seal(value)
 		if err != nil {
 			return model.Bot{}, err
 		}
-		bot.WebhookSecretEnc, bot.WebhookSecretHint = sealed, secret.MaskSecret(secretValue)
+		bot.WebhookSecretEnc, bot.WebhookSecretHint = sealed, secret.MaskSecret(value)
 	}
 
-	if raw := strings.TrimSpace(r.PostFormValue("webhook_domain")); raw != "" {
+	if raw := strings.TrimSpace(in.WebhookDomain); raw != "" {
 		domain, err := validateDomain(raw)
 		if err != nil {
 			return model.Bot{}, err
@@ -314,58 +387,16 @@ func (s *Server) botFromForm(r *http.Request, existing *model.Bot) (model.Bot, e
 		bot.WebhookDomain = domain
 	}
 
-	path, err := validatePath(r.PostFormValue("webhook_path"))
+	hookPath, err := validatePath(in.WebhookPath)
 	if err != nil {
 		return model.Bot{}, err
 	}
-	bot.WebhookPath = path
+	bot.WebhookPath = hookPath
 
-	if raw := strings.TrimSpace(r.PostFormValue("upstream_url")); raw != "" {
-		upstream, err := validateUpstream(raw)
-		if err != nil {
-			return model.Bot{}, err
-		}
-		bot.UpstreamURL = upstream
+	upstream, err := validateUpstream(in.UpstreamURL)
+	if err != nil {
+		return model.Bot{}, err
 	}
+	bot.UpstreamURL = upstream
 	return bot, nil
-}
-
-func botViewOf(b model.Bot) botView {
-	v := botView{
-		ID: b.ID, Name: b.Name, TokenHint: b.TokenHint, SecretHint: b.WebhookSecretHint,
-		Domain: b.WebhookDomain, Path: b.WebhookPath, Upstream: b.UpstreamURL,
-		Enabled: b.Enabled, Updated: b.UpdatedAt,
-	}
-	if b.WebhookDomain != "" {
-		v.Webhook = "https://" + b.WebhookDomain + b.WebhookPath
-	}
-	return v
-}
-
-func viewFromForm(r *http.Request) *botView {
-	return &botView{
-		Name:     strings.TrimSpace(r.PostFormValue("name")),
-		Domain:   strings.TrimSpace(r.PostFormValue("webhook_domain")),
-		Path:     strings.TrimSpace(r.PostFormValue("webhook_path")),
-		Upstream: strings.TrimSpace(r.PostFormValue("upstream_url")),
-		Enabled:  r.PostFormValue("enabled") == "on",
-	}
-}
-
-func (s *Server) audit(r *http.Request, action, details string) {
-	actor := "admin"
-	if sess := session(r); sess != nil {
-		if a, err := s.Store.AdminByID(r.Context(), sess.AdminID); err == nil && a != nil {
-			actor = a.Login
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	s.Store.AddAudit(ctx, actor, action, details)
-}
-
-func (s *Server) event(r *http.Request, level, kind string, botID int64, message string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	s.Store.AddEvent(ctx, level, kind, botID, message)
 }
